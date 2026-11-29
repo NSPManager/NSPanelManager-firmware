@@ -1,4 +1,6 @@
 #pragma once
+#include <string>
+#include <atomic>
 #include <esp_err.h>
 #include <esp_http_client.h>
 #include <esp_https_ota.h>
@@ -132,6 +134,32 @@ private:
 
   // If an update task is running, this is a handle for that task.
   static inline TaskHandle_t _current_update_task = NULL;
+  // The update _current_update_task runs: what kind, since when and at which step, to say why an update command is ignored.
+  static inline const char *_update_kind = "";
+  static inline std::atomic<int64_t> _update_started_us = 0;
+  static inline std::atomic<const char *> _update_step = "idle";
+
+  /**
+   * Start the update a command asks for ("firmware_update", "firmware_update_force" or "tft_update"),
+   * unless one is already running. Runs on the MQTT task.
+   */
+  static void _start_update(const std::string &command);
+  static void _set_update_step(const char *step);
+
+  /**
+   * The update task is ending without a restart: allow the next update.
+   */
+  static void _end_update();
+
+  /**
+   * The GUI update, run by update_gui(). Returns when the update ends without a restart.
+   */
+  static void _run_gui_update();
+
+  /**
+   * Log why the GUI update cannot go on and restart: the display was taken over for it.
+   */
+  [[noreturn]] static void _give_up_gui_update(const char *reason);
 
   // Next Nextion update TFT update offset.
   static inline uint64_t _nextion_update_current_offset = 0;

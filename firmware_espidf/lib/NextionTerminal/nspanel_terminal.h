@@ -40,7 +40,12 @@ namespace nspanel_terminal {
 inline uint32_t micros() { return static_cast<uint32_t>(esp_timer_get_time()); }
 inline uint32_t millis() { return static_cast<uint32_t>(esp_timer_get_time() / 1000ULL); }
 inline void delay(uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms)); }
-inline void feed_wdt() { esp_task_wdt_reset(); } // harmless if task isn't subscribed
+// Only tasks subscribed to the task watchdog may reset it: for any other, ESP-IDF logs an error on
+// every call. The LVGL task, which waits for frame slots, is not subscribed.
+inline void feed_wdt() {
+  if (esp_task_wdt_status(NULL) == ESP_OK)
+    esp_task_wdt_reset();
+}
 
 class NSPanelDisplay {
 public:
@@ -51,10 +56,13 @@ public:
     uint16_t width = 454; // EU 454x320, US 320x480 (check your TFT)
     uint16_t height = 320;
     // false: 4 encoded frame slots in internal RAM (falls back to PSRAM).
-    // true : allocate them in PSRAM (requires PSRAM enabled in sdkconfig).
+    // true : allocate them in PSRAM (falls back to internal RAM). They take
+    //        about 75 KB, which internal RAM, also needed by Wi-Fi, can ill afford.
     bool frame_slots_psram = false;
     int initial_brightness = -1; // 0-100, or -1 to leave untouched
-    std::string tft_url;         // optional: HTTP URL for TFT upload (whmi-wris)
+    // The display's stored default baud rate (bauds=), which it starts at and returns to after the
+    // stream. 115200 unless the display was set to another rate, e.g. by another project.
+    uint32_t base_baud = 115200;
   };
 
   // Single, process-lifetime instance (constructed on first use, never goes
@@ -91,7 +99,6 @@ public:
     wake_transport_();
   }
   void request_enter();
-  void request_tft_upload();
   void request_brightness(int percent);
   // Safe from any task: the actual lv_obj_invalidate happens in the LVGL task.
   void request_full_redraw() {
@@ -213,11 +220,6 @@ private:
   void request_repaint_(); // sets invalidate_requested_ only; never calls LVGL
   void drop_frame_(const char *reason);
 
-  // ---- TFT upload (unchanged; already esp_http_client based) ----
-  bool upload_tft_();
-  bool upload_ack_(uint32_t &position, uint32_t expected);
-  bool start_upload_task_();
-  static void upload_task_entry_(void *arg);
 
   // ---- State machine ----
   State state_ = State::BOOT_WAIT;
@@ -251,12 +253,11 @@ private:
   int16_t touch_x_ = 0, touch_y_ = 0;
   unsigned dropped_touches_ = 0, dropped_frames_ = 0;
 
-  bool upload_pending_ = false;
   int16_t initial_brightness_ = -1;
   uint8_t brightness_percent_ = 100;
   bool brightness_selected_ = false;
   bool brightness_pending_ = false, brightness_resume_ = false;
-  std::string tft_url_;
+  uint32_t base_baud_ = 115200;
 
   // ---- LVGL 9 glue (all callbacks run in the LVGL task, LVGL lock held) ----
   lv_display_t *lvgl_display_ = nullptr;
@@ -289,9 +290,6 @@ private:
   std::atomic<bool> task_running_{false};
   std::atomic<bool> control_stop_{false};
   std::atomic<bool> control_running_{false};
-  std::atomic<bool> upload_running_{false};
-  std::atomic<bool> upload_finished_{false};
-  std::atomic<bool> upload_ok_{false};
   TaskHandle_t task_ = nullptr;
   TaskHandle_t control_task_ = nullptr;
   bool refresh_active_ = false;

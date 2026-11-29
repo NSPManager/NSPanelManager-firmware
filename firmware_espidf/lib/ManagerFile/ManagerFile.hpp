@@ -18,8 +18,14 @@
  *
  * The file is stored as /littlefs/<name>.bin, and its ETag as /littlefs/<name>.etag after it: the
  * ETag file marks the stored file complete. LittleFS only commits a file when it is closed, so a
- * power loss leaves no file or a complete one. (rename() is not available: CONFIG_VFS_SUPPORT_DIR
- * is off.)
+ * power loss leaves no file or a complete one.
+ *
+ * CONFIG_VFS_SUPPORT_DIR is off, which leaves out stat(), unlink() (and so remove()) and rename().
+ * Sizes are read with fseek()/ftell() instead, and a file is removed by truncating it to nothing:
+ * an empty file counts as no file.
+ *
+ * The ETag of the copy in use is also kept in memory, so it is sent even if the file could not be
+ * stored: an unchanged file is then downloaded at most once after each start.
  *
  * Files are downloaded on one shared task, see register_updater().
  */
@@ -67,6 +73,17 @@ public:
   void remove();
 
   /**
+   * Size of a file in bytes, or -1 if it does not exist or can not be read. Works without stat().
+   */
+  static long file_size(const char *path);
+
+  /**
+   * Remove a file the only way available without unlink(): truncate it to nothing, which frees its
+   * space. Does nothing if it does not exist.
+   */
+  static void discard(const char *path);
+
+  /**
    * Run update() on the shared download task whenever request_updates() is called. Call before the
    * first request_updates(). The task is started on the first registration.
    */
@@ -79,6 +96,7 @@ public:
 
 private:
   bool _stored_file_exists(size_t expected_size);
+  std::string _read_stored_etag();
   void _log_store_failure(const char *step, size_t size);
   static void _task(void *param);
 
@@ -87,6 +105,7 @@ private:
   std::string _url_path;
   std::string _url_query;
   std::string _downloaded_etag; // ETag of the file returned by the last download()
+  std::string _in_use_etag;     // ETag of the copy in use: loaded, or downloaded and stored (even if storing it failed)
 
   static inline TaskHandle_t _task_handle = NULL;
   static inline std::vector<void (*)()> _updaters;

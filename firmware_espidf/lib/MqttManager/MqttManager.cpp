@@ -3,6 +3,7 @@
 #include <MqttManager.hpp>
 #include <NSPM_ConfigManager.hpp>
 #include <WiFiManager.hpp>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -33,6 +34,12 @@ static_assert(SUBACK_TIMEOUT_MS > SUBSCRIBE_MAX_IN_FLIGHT * MQTT_WRITE_TIMEOUT_M
 // Number of unmatched SUBACKs to remember, see _early_subacks. Never needs to hold more than
 // SUBSCRIBE_MAX_IN_FLIGHT of them, with room to spare.
 #define EARLY_SUBACKS_MAX 32
+// After a (re)connect, every subscription should be back well within this: one SUBACK timeout and resend.
+#define SUBSCRIPTIONS_RESTORE_WARN_MS (2 * SUBACK_TIMEOUT_MS)
+// Still missing this long after connecting: reconnect and start over.
+#define SUBSCRIPTIONS_RESTORE_DEADLINE_MS (3 * SUBACK_TIMEOUT_MS)
+// How many missing subscriptions to name in the log.
+#define SUBSCRIPTIONS_MISSING_LOGGED 8
 
 static int64_t millis() {
   return esp_timer_get_time() / 1000;
@@ -188,7 +195,9 @@ void MqttManager::_mqtt_event_handler(void *arg, esp_event_base_t event_base, in
       subscription.msg_id = -1;
       subscription.failures = 0;
       subscription.next_attempt_ms = 0;
+      subscription.rejected = false;
     }
+    MqttManager::_connected_at_ms = millis();
     MqttManager::_pending_unsubscribes.clear();
     MqttManager::_early_subacks.clear();
     xSemaphoreGive(MqttManager::_subscriptions_mutex);
@@ -216,11 +225,15 @@ void MqttManager::_mqtt_event_handler(void *arg, esp_event_base_t event_base, in
 
   case MQTT_EVENT_DISCONNECTED:
     MqttManager::_connected = false;
+    MqttManager::_connected_at_ms = 0;
     // Stop any online-status retry still running for the connection that just dropped. This
     // handler can be running on that very task — esp_mqtt_client_publish() dispatches
     // MQTT_EVENT_DISCONNECTED inline when its write fails — so it must never delete it.
     MqttManager::_online_update_generation++;
-    ESP_LOGW("MqttManager", "Lost connection to MQTT server. Online status generation %lu.", MqttManager::_online_update_generation.load());
+    // Wi-Fi and lwIP buffers come from internal RAM: show how much was left, to tell memory shortage from network trouble.
+    ESP_LOGW("MqttManager", "Lost connection to MQTT server. Online status generation %lu. Internal RAM free: %u bytes (lowest since boot %u, largest block %u).",
+             MqttManager::_online_update_generation.load(), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     break;
 
   case MQTT_EVENT_ERROR:
@@ -331,6 +344,7 @@ void MqttManager::_handle_suback(int msg_id, bool failed) {
       if (failed) {
         // For example denied by a broker ACL. Keep retrying with backoff in case it is fixed.
         subscription.state = SubscriptionState::PENDING;
+        subscription.rejected = true;
         subscription.msg_id = -1;
         uint32_t backoff_ms = std::min(1000 << std::min<uint8_t>(subscription.failures, 5), SUBSCRIBE_MAX_BACKOFF_MS);
         subscription.next_attempt_ms = millis() + backoff_ms;
@@ -364,12 +378,81 @@ void MqttManager::_handle_suback(int msg_id, bool failed) {
   MqttManager::_early_subacks.push_back({msg_id, failed, now});
 }
 
+static const char *subscription_state_name(int state) {
+  static const char *const names[] = {"pending", "awaiting SUBACK", "subscribed"};
+  return state >= 0 && state < 3 ? names[state] : "unknown";
+}
+
+void MqttManager::_audit_subscriptions() {
+  // The connection last audited, and whether its audit is finished. Only this task runs this.
+  static int64_t audited_connection_ms = -1;
+  static bool audit_done = false;
+  static bool warned = false;
+
+  int64_t connected_at = MqttManager::_connected_at_ms;
+  if (connected_at == 0) {
+    return;
+  }
+  if (connected_at != audited_connection_ms) {
+    audited_connection_ms = connected_at;
+    audit_done = false;
+    warned = false;
+  }
+  if (audit_done) {
+    return;
+  }
+
+  int64_t since_connect_ms = millis() - connected_at;
+  size_t total = 0, subscribed = 0, rejected = 0;
+  std::string missing;
+  xSemaphoreTake(MqttManager::_subscriptions_mutex, portMAX_DELAY);
+  for (const Subscription &subscription : MqttManager::_subscriptions) {
+    total++;
+    if (subscription.state == SubscriptionState::SUBSCRIBED) {
+      subscribed++;
+      continue;
+    }
+    if (subscription.rejected) {
+      rejected++;
+    }
+    if (total - subscribed <= SUBSCRIPTIONS_MISSING_LOGGED) {
+      char line[64];
+      snprintf(line, sizeof(line), " (%s, %u failures%s)", subscription_state_name((int)subscription.state), subscription.failures, subscription.rejected ? ", refused by broker" : "");
+      missing.append(missing.empty() ? "" : ", ");
+      missing.append(subscription.topic);
+      missing.append(line);
+    }
+  }
+  xSemaphoreGive(MqttManager::_subscriptions_mutex);
+
+  if (subscribed == total) {
+    ESP_LOGI("MqttManager", "All %u MQTT subscriptions in place %lld ms after connecting.", (unsigned)total, since_connect_ms);
+    audit_done = true;
+    return;
+  }
+  if (since_connect_ms >= SUBSCRIPTIONS_RESTORE_WARN_MS && !warned) {
+    warned = true;
+    ESP_LOGW("MqttManager", "%u of %u MQTT subscriptions still missing %lld ms after connecting: %s", (unsigned)(total - subscribed), (unsigned)total, since_connect_ms, missing.c_str());
+  }
+  if (since_connect_ms >= SUBSCRIPTIONS_RESTORE_DEADLINE_MS) {
+    audit_done = true;
+    if (total - subscribed > rejected) {
+      // The panel would stay connected but miss commands for those topics: start over with a new connection.
+      ESP_LOGE("MqttManager", "%u MQTT subscriptions still missing %lld ms after connecting. Reconnecting to restore them.", (unsigned)(total - subscribed - rejected), since_connect_ms);
+      esp_mqtt_client_disconnect(MqttManager::_mqtt_client); // esp-mqtt reconnects on its own
+    } else {
+      ESP_LOGE("MqttManager", "The broker refused %u MQTT subscriptions. Check its access rules for this panel.", (unsigned)rejected);
+    }
+  }
+}
+
 void MqttManager::_task_manage_subscriptions(void *param) {
   for (;;) {
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
     if (!MqttManager::connected()) {
       continue; // Everything is subscribed again on MQTT_EVENT_CONNECTED.
     }
+    MqttManager::_audit_subscriptions();
 
     // Send queued UNSUBSCRIBEs first, in order, so that unsubscribe(topic) followed by
     // subscribe(topic) reaches the broker in that order. If one fails, send nothing else

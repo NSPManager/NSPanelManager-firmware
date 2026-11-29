@@ -21,7 +21,7 @@ size_t image_size() {
 
 void BackgroundManager::init() {
   esp_log_level_set("BackgroundManager", ConfigManager::log_level);
-  ::remove("/littlefs/background.tmp"); // Written by earlier firmware
+  ManagerFile::discard("/littlefs/background.tmp"); // Written by earlier firmware: free its space
 
   size_t size;
   uint8_t *pixels = file.load(&size, image_size());

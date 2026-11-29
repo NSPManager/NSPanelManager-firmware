@@ -3,7 +3,6 @@
 #include "nspanel_terminal.h"
 
 #include <driver/uart.h>
-#include <esp_http_client.h>
 #include <esp_memory_utils.h>
 
 #include <algorithm>
@@ -50,7 +49,7 @@ esp_err_t NSPanelDisplay::begin(const Config &cfg) {
   width_ = cfg.width;
   height_ = cfg.height;
   frame_slots_psram_ = cfg.frame_slots_psram;
-  tft_url_ = cfg.tft_url;
+  base_baud_ = cfg.base_baud;
   if (cfg.initial_brightness >= 0 && cfg.initial_brightness <= 100) {
     initial_brightness_ = int16_t(cfg.initial_brightness);
     brightness_percent_ = uint8_t(cfg.initial_brightness);
@@ -104,10 +103,6 @@ void NSPanelDisplay::end() {
   while (task_running_)
     vTaskDelay(1);
   task_ = nullptr;
-  while (upload_running_) {
-    feed_wdt();
-    vTaskDelay(pdMS_TO_TICKS(10));
-  }
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   if (state_ == State::STREAM && stream_.idle()) {
     stream_.request_exit();
@@ -132,6 +127,8 @@ uint8_t *NSPanelDisplay::alloc_frame_slots_(size_t bytes) {
   void *p = nullptr;
   if (frame_slots_psram_) {
     p = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!p)
+      p = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   } else {
     // PREFER_INTERNAL: internal RAM first, PSRAM as fallback.
     p = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -687,16 +684,12 @@ void NSPanelDisplay::finish_recovery_() {
   state_ = State::STOPPED;
   terminal_active_ = false;
   fast_loop_ = false;
-  ESP_LOGI(TAG, "UART restored to 115200; terminal stopped");
+  ESP_LOGI(TAG, "UART restored to %lu; terminal stopped", (unsigned long)base_baud_);
   if (startup_retry_ && !exit_requested_)
     request_enter();
 }
 void NSPanelDisplay::request_enter() {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  if (upload_running_) {
-    ESP_LOGW(TAG, "TFT upload in progress; enter ignored");
-    return;
-  }
   // Frame slots are allocated when the stream starts, so a stopped terminal
   // must still be able to re-enter and retry the allocation.
   if (state_ != State::STOPPED)
@@ -714,17 +707,6 @@ void NSPanelDisplay::request_enter() {
   state_ = State::BOOT_WAIT;
   wake_transport_();
   deadline_ = millis() + 300;
-}
-void NSPanelDisplay::request_tft_upload() {
-  std::lock_guard<std::recursive_mutex> lock(mutex_);
-  if (tft_url_.empty() || upload_pending_ || upload_running_) {
-    ESP_LOGE(TAG, "TFT upload unavailable or already running");
-    return;
-  }
-  upload_pending_ = true;
-  startup_retry_ = false;
-  if (state_ != State::STOPPED)
-    request_exit();
 }
 void NSPanelDisplay::request_brightness(int percent) {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
@@ -750,185 +732,10 @@ void NSPanelDisplay::request_brightness(int percent) {
 }
 
 // ---------------------------------------------------------------------------
-// TFT upload (whmi-wris over HTTP range requests)
-// ---------------------------------------------------------------------------
-bool NSPanelDisplay::upload_ack_(uint32_t &position, uint32_t expected) {
-  uint8_t reply[5]{};
-  size_t count = 0;
-  const uint32_t start = millis();
-  while (millis() - start < 5000) {
-    uint8_t b;
-    if (available() && read_byte(&b)) {
-      if (!count && b != 0x05 && b != 0x08)
-        continue;
-      reply[count++] = b;
-      if (reply[0] == 0x05 || count == 5)
-        break;
-    } else {
-      feed_wdt();
-      delay(1);
-    }
-  }
-  if (!count)
-    return false;
-  if (reply[0] == 0x05) {
-    position = expected;
-    return true;
-  }
-  if (count != 5)
-    return false;
-  position = uint32_t(reply[1]) | uint32_t(reply[2]) << 8 | uint32_t(reply[3]) << 16 | uint32_t(reply[4]) << 24;
-  if (position == 0)
-    position = expected;
-  return true;
-}
-
-bool NSPanelDisplay::upload_tft_() {
-  esp_http_client_config_t config{};
-  config.url = tft_url_.c_str();
-  config.timeout_ms = 5000;
-  auto http = esp_http_client_init(&config);
-  if (!http)
-    return false;
-  esp_http_client_set_method(http, HTTP_METHOD_HEAD);
-  uint32_t size = 0;
-  if (esp_http_client_open(http, 0) == ESP_OK) {
-    esp_http_client_fetch_headers(http);
-    if (esp_http_client_get_status_code(http) == 200)
-      size = esp_http_client_get_content_length(http);
-  }
-  esp_http_client_close(http);
-  if (size < 4096 || size > 16777216) {
-    ESP_LOGE(TAG, "TFT server must provide Content-Length (size=%u)", unsigned(size));
-    esp_http_client_cleanup(http);
-    return false;
-  }
-  drain_();
-  const auto port = port_;
-  auto command = [this, port](const char *s) {
-    write_str(s);
-    const uint8_t end[] = {255, 255, 255};
-    write_array(end, sizeof end);
-    uart_wait_tx_done(port, pdMS_TO_TICKS(1000));
-  };
-  // Leave Nextion protocol reparse mode (recmod=1, e.g. Lovelace UI), otherwise no command gets through.
-  command("DRAKJHSUYDGBNCJHGJKSHBDN");
-  command("recmod=0");
-  command("sleep=0");
-  command("dim=100");
-  delay(250);
-  drain_();
-  char request[64];
-  std::snprintf(request, sizeof request, "whmi-wris %u,115200,1", unsigned(size));
-  command(request);
-  uint32_t position = 0;
-  if (!upload_ack_(position, 0) || position != 0) {
-    ESP_LOGE(TAG, "Display did not accept TFT upload");
-    esp_http_client_cleanup(http);
-    return false;
-  }
-  ESP_LOGI(TAG, "Uploading TFT: %u bytes", unsigned(size));
-  std::vector<uint8_t> buffer(4096);
-  unsigned retries = 0;
-  while (position < size) {
-    const uint32_t start = position;
-    const size_t count = std::min<size_t>(buffer.size(), size - start);
-    char range[64];
-    std::snprintf(range, sizeof range, "bytes=%u-%u", unsigned(start), unsigned(start + count - 1));
-    esp_http_client_set_method(http, HTTP_METHOD_GET);
-    esp_http_client_set_header(http, "Range", range);
-    if (esp_http_client_open(http, 0) != ESP_OK) {
-      esp_http_client_cleanup(http);
-      return false;
-    }
-    esp_http_client_fetch_headers(http);
-    const int code = esp_http_client_get_status_code(http);
-    if (code != 206 || esp_http_client_get_content_length(http) != int(count)) {
-      ESP_LOGE(TAG, "TFT range request failed at %u: HTTP %d", unsigned(start), code);
-      esp_http_client_cleanup(http);
-      return false;
-    }
-    size_t read = 0;
-    const uint32_t read_start = millis();
-    while (read < count && millis() - read_start < 5000) {
-      int n = esp_http_client_read(http, reinterpret_cast<char *>(buffer.data() + read), count - read);
-      if (n < 0) {
-        ESP_LOGE(TAG, "TFT range read failed at %u", unsigned(start));
-        esp_http_client_close(http);
-        esp_http_client_cleanup(http);
-        return false;
-      }
-      if (n > 0)
-        read += n;
-      else
-        vTaskDelay(pdMS_TO_TICKS(1));
-      feed_wdt();
-    }
-    esp_http_client_close(http);
-    if (read != count) {
-      esp_http_client_cleanup(http);
-      return false;
-    }
-    write_array(buffer.data(), count);
-    if (uart_wait_tx_done(port, pdMS_TO_TICKS(5000)) != ESP_OK || !upload_ack_(position, start + count) ||
-        position > size || position == start) {
-      esp_http_client_cleanup(http);
-      return false;
-    }
-    if (position < start + count && ++retries > 5) {
-      esp_http_client_cleanup(http);
-      return false;
-    }
-    if (position == start + count)
-      retries = 0;
-    if ((position / 4096) % 32 == 0 || position == size)
-      ESP_LOGI(TAG, "TFT upload %u/%u", unsigned(position), unsigned(size));
-    feed_wdt();
-  }
-  ESP_LOGI(TAG, "TFT upload transfer complete");
-  esp_http_client_cleanup(http);
-  return true;
-}
-bool NSPanelDisplay::start_upload_task_() {
-  if (upload_running_ || upload_finished_)
-    return false;
-  upload_running_ = true;
-  // The upload runs in its own task so the control task and the rest of the
-  // firmware keep running during the transfer. The transport task is already
-  // parked in STOPPED and does not touch the UART.
-  if (xTaskCreatePinnedToCore(upload_task_entry_, "nspanel_tft", 8192, this, 1, nullptr, TASK_CORE) != pdPASS) {
-    upload_running_ = false;
-    return false;
-  }
-  return true;
-}
-void NSPanelDisplay::upload_task_entry_(void *arg) {
-  auto *self = static_cast<NSPanelDisplay *>(arg);
-  const bool ok = self->upload_tft_();
-  self->upload_ok_ = ok;
-  self->upload_finished_ = true;
-  self->upload_running_ = false;
-  vTaskDelete(nullptr);
-}
-
-// ---------------------------------------------------------------------------
 // State machine (runs in the control task; was Component::loop())
 // ---------------------------------------------------------------------------
 void NSPanelDisplay::loop() {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  if (upload_finished_) {
-    upload_finished_ = false;
-    const bool ok = upload_ok_;
-    ESP_LOGI(TAG, "TFT upload %s", ok ? "complete" : "failed");
-    brightness_pending_ = true; // Upload wakes the display at 100%; restore the selected level.
-    brightness_resume_ = true;
-    state_ = State::BOOT_WAIT;
-    exit_requested_ = false;
-    deadline_ = millis() + (ok ? 3000 : 1000);
-    return;
-  }
-  if (upload_running_)
-    return;
   if (repaint_pending_ && state_ == State::STREAM && !refresh_active_ && !lvgl_refreshing_) {
     // A dropped flush area or job wait must not leave stale pixels until the
     // next unrelated redraw. Ask the LVGL task to invalidate once the current
@@ -1074,7 +881,7 @@ void NSPanelDisplay::loop() {
     break;
   case State::RECOVER_WAIT:
     if (overdue) {
-      if (!change_baud_(115200)) {
+      if (!change_baud_(base_baud_)) {
         ESP_LOGE(TAG, "UART baud restoration failed");
         finish_recovery_();
         break;
@@ -1084,7 +891,7 @@ void NSPanelDisplay::loop() {
     break;
   case State::RECOVER_BAUD:
     if (read_fixed_(8)) {
-      if (rx_[0] != 0x71 || protocol::get32(rx_.data() + 1) != 115200 || rx_[5] != 255 || rx_[6] != 255 ||
+      if (rx_[0] != 0x71 || protocol::get32(rx_.data() + 1) != base_baud_ || rx_[5] != 255 || rx_[6] != 255 ||
           rx_[7] != 255) {
         startup_retry_ = false;
         finish_recovery_();
@@ -1220,17 +1027,7 @@ void NSPanelDisplay::loop() {
     }
     break;
   case State::STOPPED:
-    if (upload_pending_) {
-      upload_pending_ = false;
-      if (!start_upload_task_()) {
-        ESP_LOGE(TAG, "TFT upload task creation failed");
-        brightness_pending_ = true;
-        brightness_resume_ = true;
-        state_ = State::BOOT_WAIT;
-        exit_requested_ = false;
-        deadline_ = millis() + 1000;
-      }
-    } else if (brightness_pending_) {
+    if (brightness_pending_) {
       brightness_pending_ = false;
       drain_();
       char command[24];

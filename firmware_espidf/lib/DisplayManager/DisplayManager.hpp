@@ -1,4 +1,5 @@
 #pragma once
+#include <driver/uart.h>
 #include <cstdint>
 #include <ConfigManager.hpp>
 #include <esp_err.h>
@@ -55,6 +56,24 @@ public:
   static void apply_orientation_from_config(NSPanelConfig__NSPanelDisplayOrientation orientation);
 
   /**
+   * @brief Stop the LVGL display driver for good and leave the display's UART and power to the
+   * caller, for a GUI (TFT) update. LVGL keeps running but nothing it draws reaches the display.
+   * The panel restarts after the update to get the display back. Safe to call more than once.
+   */
+  static void release_for_gui_update();
+
+  /**
+   * @brief The UART the display is connected to.
+   */
+  static uart_port_t uart_port();
+
+  /**
+   * @brief Power cycle the display, which brings it back at its stored default baud rate
+   * (ConfigManager::communication_baud_rate), and set the UART to that rate.
+   */
+  static void power_cycle_display();
+
+  /**
    * Holds the LVGL lock for its lifetime. Every LVGL call made outside the LVGL
    * task must be made while holding one:
    *
@@ -85,6 +104,7 @@ private:
   static inline uint16_t _height = LANDSCAPE_HEIGHT;
   static inline ConfigManager::DisplayOrientation _orientation = ConfigManager::DisplayOrientation::LANDSCAPE;
   static inline bool _restart_pending = false;
+  static inline bool _released_for_gui_update = false;
 
   static inline lv_display_t *_display = nullptr;
 };

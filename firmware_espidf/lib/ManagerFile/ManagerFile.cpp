@@ -8,7 +8,6 @@
 #include <esp_littlefs.h>
 #include <esp_log.h>
 #include <strings.h>
-#include <sys/stat.h>
 
 namespace {
 esp_err_t http_event_handler(esp_http_client_event_t *event) {
@@ -25,10 +24,28 @@ ManagerFile::ManagerFile(const char *name, const char *url_path) {
   this->_url_path = url_path;
 }
 
+long ManagerFile::file_size(const char *path) {
+  FILE *file = fopen(path, "rb");
+  if (file == NULL) {
+    return -1;
+  }
+  long size = fseek(file, 0, SEEK_END) == 0 ? ftell(file) : -1;
+  fclose(file);
+  return size;
+}
+
+void ManagerFile::discard(const char *path) {
+  if (ManagerFile::file_size(path) > 0) {
+    FILE *file = fopen(path, "wb"); // Truncates
+    if (file != NULL) {
+      fclose(file);
+    }
+  }
+}
+
 bool ManagerFile::_stored_file_exists(size_t expected_size) {
-  struct stat st;
-  return stat(this->_etag_path.c_str(), &st) == 0 && stat(this->_path.c_str(), &st) == 0 && st.st_size > 0 &&
-         (expected_size == 0 || (size_t)st.st_size == expected_size);
+  long size = ManagerFile::file_size(this->_path.c_str());
+  return ManagerFile::file_size(this->_etag_path.c_str()) > 0 && size > 0 && (expected_size == 0 || (size_t)size == expected_size);
 }
 
 ManagerFile::Result ManagerFile::download(uint8_t **data, size_t *size, size_t expected_size, size_t max_size) {
@@ -44,15 +61,10 @@ ManagerFile::Result ManagerFile::download(uint8_t **data, size_t *size, size_t e
   std::string url = "http://" + manager_address + ":" + std::to_string(NSPM_ConfigManager::get_manager_port()) + this->_url_path +
                     std::to_string(config->nspanel_id) + this->_url_query;
 
-  std::string stored_etag;
-  if (this->_stored_file_exists(expected_size)) {
-    FILE *file = fopen(this->_etag_path.c_str(), "r");
-    if (file != NULL) {
-      char buffer[128] = {};
-      size_t length = fread(buffer, 1, sizeof(buffer) - 1, file);
-      fclose(file);
-      stored_etag.assign(buffer, length);
-    }
+  // The copy in use, else the stored one: whichever the manager can compare with.
+  std::string stored_etag = this->_in_use_etag;
+  if (stored_etag.empty() && this->_stored_file_exists(expected_size)) {
+    stored_etag = this->_read_stored_etag();
   }
   this->_downloaded_etag.clear();
 
@@ -83,7 +95,7 @@ ManagerFile::Result ManagerFile::download(uint8_t **data, size_t *size, size_t e
   if (status == 304) {
     result = Result::UNCHANGED;
   } else if (status == 404) {
-    bool had_file = this->_stored_file_exists(0);
+    bool had_file = this->_stored_file_exists(0) || !this->_in_use_etag.empty();
     this->remove();
     result = had_file ? Result::REMOVED : Result::UNCHANGED;
   } else if (status == 200) {
@@ -123,6 +135,8 @@ void ManagerFile::store(const uint8_t *data, size_t size) {
   // The old file goes first: LittleFS on the Sonoff may not have room for two. The ETag file is
   // written after the file and marks it complete, see _stored_file_exists().
   this->remove();
+  // In use from now on, whether or not it can be stored: an unchanged file is not downloaded again before a restart.
+  this->_in_use_etag = this->_downloaded_etag;
   if (this->_downloaded_etag.empty()) {
     ESP_LOGW("ManagerFile", "The manager sent no ETag for %s, so it is not stored. It will be downloaded again after a restart.", this->_path.c_str());
     return;
@@ -137,6 +151,7 @@ void ManagerFile::store(const uint8_t *data, size_t size) {
   if (written != size || !closed) {
     this->_log_store_failure(written != size ? "write the file" : "finish writing the file", size);
     this->remove();
+    this->_in_use_etag = this->_downloaded_etag; // Still in use, from memory
     return;
   }
   file = fopen(this->_etag_path.c_str(), "w");
@@ -145,6 +160,7 @@ void ManagerFile::store(const uint8_t *data, size_t size) {
   if (written != this->_downloaded_etag.size() || !closed) {
     this->_log_store_failure("write the ETag", size);
     this->remove();
+    this->_in_use_etag = this->_downloaded_etag; // Still in use, from memory
     return;
   }
   ESP_LOGI("ManagerFile", "Stored %s.", this->_path.c_str());
@@ -155,30 +171,44 @@ uint8_t *ManagerFile::load(size_t *size, size_t expected_size) {
   if (!this->_stored_file_exists(expected_size)) {
     return nullptr;
   }
-  struct stat st;
-  stat(this->_path.c_str(), &st);
-  uint8_t *data = static_cast<uint8_t *>(heap_caps_malloc(st.st_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  long file_size = ManagerFile::file_size(this->_path.c_str());
+  uint8_t *data = static_cast<uint8_t *>(heap_caps_malloc(file_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (data == nullptr) {
     ESP_LOGE("ManagerFile", "Not enough PSRAM for the stored %s.", this->_path.c_str());
     return nullptr;
   }
   FILE *file = fopen(this->_path.c_str(), "rb");
-  size_t read = file != NULL ? fread(data, 1, st.st_size, file) : 0;
+  size_t read = file != NULL ? fread(data, 1, file_size, file) : 0;
   if (file != NULL) {
     fclose(file);
   }
-  if (read != (size_t)st.st_size) {
+  if (read != (size_t)file_size) {
     ESP_LOGE("ManagerFile", "Failed to read the stored %s.", this->_path.c_str());
     heap_caps_free(data);
     return nullptr;
   }
   *size = read;
+  this->_in_use_etag = this->_read_stored_etag();
   return data;
 }
 
 void ManagerFile::remove() {
-  ::remove(this->_etag_path.c_str());
-  ::remove(this->_path.c_str());
+  // The ETag first: without it the file counts as incomplete.
+  ManagerFile::discard(this->_etag_path.c_str());
+  ManagerFile::discard(this->_path.c_str());
+  this->_in_use_etag.clear();
+}
+
+std::string ManagerFile::_read_stored_etag() {
+  std::string etag;
+  FILE *file = fopen(this->_etag_path.c_str(), "r");
+  if (file != NULL) {
+    char buffer[128] = {};
+    size_t length = fread(buffer, 1, sizeof(buffer) - 1, file);
+    fclose(file);
+    etag.assign(buffer, length);
+  }
+  return etag;
 }
 
 void ManagerFile::_log_store_failure(const char *step, size_t size) {

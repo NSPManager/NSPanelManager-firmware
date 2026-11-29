@@ -63,8 +63,11 @@ esp_err_t DisplayManager::init() {
       .uart_port = DISPLAY_UART,
       .width = DisplayManager::_width,
       .height = DisplayManager::_height,
+      // The encoded frames only go from here to the UART driver, at 4 Mbaud: PSRAM is fast enough,
+      // and the ~75 KB stay free in internal RAM for Wi-Fi's buffers.
+      .frame_slots_psram = true,
       .initial_brightness = 100,
-      .tft_url = "",
+      .base_baud = ConfigManager::communication_baud_rate,
   };
 
   lv_init();
@@ -191,8 +194,33 @@ void DisplayManager::_task_restart_for_orientation(void *param) {
   StatusUpdateManager::reboot(); // Does not return.
 }
 
+void DisplayManager::release_for_gui_update() {
+  if (DisplayManager::_released_for_gui_update) {
+    return;
+  }
+  DisplayManager::_released_for_gui_update = true;
+  ESP_LOGI("DisplayManager", "Stopping the display driver for a GUI update.");
+  // Stops the driver's tasks: nothing touches the UART after this. LVGL's flushes are dropped.
+  nspanel_terminal::NSPanelDisplay::instance().end();
+}
+
+uart_port_t DisplayManager::uart_port() {
+  return DISPLAY_UART;
+}
+
+void DisplayManager::power_cycle_display() {
+  gpio_set_direction(DISPLAY_POWER_GPIO, GPIO_MODE_OUTPUT);
+  gpio_set_level(DISPLAY_POWER_GPIO, 1); // Turn off power to the display (active low)
+  vTaskDelay(pdMS_TO_TICKS(250));        // Wait for screen to turn off
+  // The display comes back at its stored default, whatever baud it ran at before.
+  if (uart_set_baudrate(DISPLAY_UART, ConfigManager::communication_baud_rate) != ESP_OK) {
+    ESP_LOGE("DisplayManager", "Failed to set UART back to %lu baud while restarting the display.", ConfigManager::communication_baud_rate);
+  }
+  gpio_set_level(DISPLAY_POWER_GPIO, 0); // Turn on power to the display
+}
+
 void DisplayManager::set_brightness(int percent) {
-  if (!DisplayManager::ready()) {
+  if (!DisplayManager::ready() || DisplayManager::_released_for_gui_update) {
     return;
   }
   nspanel_terminal::NSPanelDisplay::instance().request_brightness(percent);

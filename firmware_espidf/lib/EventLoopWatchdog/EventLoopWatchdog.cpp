@@ -1,4 +1,5 @@
 #include <EventLoopWatchdog.hpp>
+#include <ManagerFile.hpp>
 #include <MqttManager.hpp>
 #include <PanelRestart.hpp>
 #include <esp_debug_helpers.h>
@@ -59,6 +60,16 @@ void EventLoopWatchdog::_task_watch(void *param) {
         EventLoopWatchdog::_handle_mqtt_stall(stuck_ms);
       }
     }
+    // Internal RAM is all that Wi-Fi, lwIP and FreeRTOS objects (tasks, semaphores) can use, and
+    // running out of it shows up far away from whatever used it up: say so while it is getting low.
+    static int64_t low_memory_logged_us = 0;
+    size_t internal_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (internal_free < EventLoopWatchdog::low_internal_ram_bytes && esp_timer_get_time() - low_memory_logged_us > 60 * 1000 * 1000) {
+      low_memory_logged_us = esp_timer_get_time();
+      ESP_LOGW("LoopWatchdog", "Internal RAM is low: %u bytes free (lowest since boot %u, largest block %u).", (unsigned)internal_free,
+               (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    }
+
     if (!stored_stall_reported && MqttManager::connected()) {
       stored_stall_reported = true;
       EventLoopWatchdog::_report_stored_mqtt_stall();
@@ -173,9 +184,13 @@ void EventLoopWatchdog::_handle_mqtt_stall(int64_t stuck_ms) {
 }
 
 void EventLoopWatchdog::_report_stored_mqtt_stall() {
+  // Removed by emptying it: remove() is not available (CONFIG_VFS_SUPPORT_DIR is off).
+  if (ManagerFile::file_size(EventLoopWatchdog::mqtt_stall_path) <= 0) {
+    return; // No stall before the last restart
+  }
   FILE *file = fopen(EventLoopWatchdog::mqtt_stall_path, "r");
   if (file == nullptr) {
-    return; // No stall before the last restart
+    return;
   }
   ESP_LOGE("LoopWatchdog", "MQTT got stuck before the last restart. What was stored then follows.");
   char line[512];
@@ -188,5 +203,5 @@ void EventLoopWatchdog::_report_stored_mqtt_stall() {
   }
   fclose(file);
   ESP_LOGE("LoopWatchdog", "End of task backtraces.");
-  ::remove(EventLoopWatchdog::mqtt_stall_path);
+  ManagerFile::discard(EventLoopWatchdog::mqtt_stall_path);
 }

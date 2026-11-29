@@ -61,6 +61,7 @@ private:
   // esp-mqtt also holds its lock while it connects, which can take a network timeout or two.
   static constexpr uint32_t mqtt_stall_after_ms = 60000;
   static constexpr const char *mqtt_stall_path = "/littlefs/mqtt_stall.txt";
+  static constexpr size_t low_internal_ram_bytes = 20 * 1024; // Warn below this much free internal RAM
   static constexpr int backtrace_depth = 16;
   static constexpr size_t capture_size = 16 * 1024;
 

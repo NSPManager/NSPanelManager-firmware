@@ -5,8 +5,8 @@
 #include <MqttManager.hpp>
 #include <NSPM_ConfigManager.hpp>
 #include <PanelRestart.hpp>
-// #include <Nextion.hpp>
-// #include <Nextion_event.hpp>
+#include <NextionUpdater.hpp>
+#include <Nextion_event.hpp>
 #include <StatusUpdateManager.hpp>
 #include <UpdateManager.hpp>
 #include <UpdateManager_event.hpp>
@@ -32,13 +32,33 @@ void UpdateManager::init() {
   MqttManager::subscribe(command_topic);
 }
 
+// A GUI update that cannot go on: how long to wait before restarting, so the error is logged first.
+constexpr uint32_t GUI_MISSING_RESTART_DELAY_MS = 10000;
+// How often to try each step of a GUI update that fails, before giving up on it.
+constexpr uint32_t GUI_UPDATE_ATTEMPTS = 20;
+
+void UpdateManager::_give_up_gui_update(const char *reason) {
+  // The display has been taken over for the update, so only a restart brings it back.
+  ESP_LOGE("UpdateManager", "Giving up on the GUI update: %s. Will restart in %lu seconds.", reason, (unsigned long)(GUI_MISSING_RESTART_DELAY_MS / 1000));
+  vTaskDelay(pdMS_TO_TICKS(GUI_MISSING_RESTART_DELAY_MS)); // Let the log line reach the manager over MQTT
+  StatusUpdateManager::reboot(); // Does not return
+  for (;;) {
+    vTaskDelay(portMAX_DELAY);
+  }
+}
+
 void UpdateManager::update_gui(void *param) {
   // Keep the radio awake for the whole update, even if a reconnect brings the screensaver back.
   WiFiManager::set_update_in_progress(true);
+  UpdateManager::_run_gui_update();
+  WiFiManager::set_update_in_progress(false); // The update ended without a reboot.
+  UpdateManager::_end_update();
+  vTaskDelete(NULL);
+}
+
+void UpdateManager::_run_gui_update() {
   std::shared_ptr<NSPanelConfig> config;
   if (NSPM_ConfigManager::get_config(&config) == ESP_OK) {
-    // esp_event_handler_register(NEXTION_EVENT, ESP_EVENT_ANY_ID, UpdateManager::_nextion_event_handler, NULL);
-
     std::string tft_file_url = "http://";
     tft_file_url.append(NSPM_ConfigManager::get_manager_address());
     tft_file_url.append(":");
@@ -51,24 +71,55 @@ void UpdateManager::update_gui(void *param) {
     http_client_config.cert_pem = NULL;
     http_client_config.keep_alive_enable = true;
 
+    UpdateManager::_set_update_step("getting the GUI file's size");
     size_t remote_tft_file_size;
-    while (UpdateManager::_get_remote_file_size(tft_file_url, &remote_tft_file_size) != ESP_OK) {
-      ESP_LOGW("UpdateManager", "Failed to get remote TFT file size. Will try again in 500ms");
-      vTaskDelay(pdMS_TO_TICKS(500));
+    esp_err_t size_result;
+    uint32_t size_attempts = 0;
+    while ((size_result = UpdateManager::_get_remote_file_size(tft_file_url, &remote_tft_file_size)) != ESP_OK) {
+      if (size_result == ESP_ERR_NOT_FOUND) {
+        // Retrying will not help: the GUI file for this panel type has not been uploaded to the manager.
+        ESP_LOGE("UpdateManager", "The manager has no GUI (TFT) file for this panel (HTTP 404 from %s). Upload the GUI file for this panel type and orientation, then update again. Will restart in %lu seconds.",
+                 tft_file_url.c_str(), (unsigned long)(GUI_MISSING_RESTART_DELAY_MS / 1000));
+        vTaskDelay(pdMS_TO_TICKS(GUI_MISSING_RESTART_DELAY_MS)); // Let the log line reach the manager over MQTT
+        StatusUpdateManager::reboot();
+      }
+      if (++size_attempts >= GUI_UPDATE_ATTEMPTS) {
+        // Nothing has been changed yet, the display still runs as before: just end the update.
+        ESP_LOGE("UpdateManager", "Could not get the GUI file's size from %s after %lu attempts. Is the manager reachable? GUI update cancelled.", tft_file_url.c_str(), (unsigned long)size_attempts);
+        return;
+      }
+      ESP_LOGW("UpdateManager", "Failed to get remote TFT file size. Will try again in 3 seconds.");
+      vTaskDelay(pdMS_TO_TICKS(3000));
     }
 
+    // Only for this update: the panel restarts after it.
+    esp_event_handler_register(NEXTION_EVENT, ESP_EVENT_ANY_ID, UpdateManager::_nextion_event_handler, NULL);
+    UpdateManager::_nextion_update_current_offset = 0;
+    UpdateManager::_nextion_update_next_chunk_size = 0;
+    UpdateManager::_nextion_update_reset_http_client = false;
+
     ESP_LOGI("UpdateManager", "Will start updating GUI. Remote file size: %zu bytes", remote_tft_file_size);
-    // while (Nextion::start_update(ConfigManager::nextion_upload_baudrate, ConfigManager::use_latest_nextion_upload_protocol, remote_tft_file_size) != ESP_OK) {
-    //   ESP_LOGW("UpdateManager", "Failed to init update process with Nextion display. Will try again in 5000ms");
-    //   vTaskDelay(pdMS_TO_TICKS(5000));
-    // }
+    UpdateManager::_set_update_step("starting the upload to the display");
+    uint32_t start_attempts = 0;
+    while (NextionUpdater::start_update(ConfigManager::nextion_upload_baudrate, ConfigManager::use_latest_nextion_upload_protocol, remote_tft_file_size) != ESP_OK) {
+      if (++start_attempts >= GUI_UPDATE_ATTEMPTS) {
+        UpdateManager::_give_up_gui_update("the display did not take the upload");
+      }
+      ESP_LOGW("UpdateManager", "Failed to init update process with Nextion display. Will try again in 5000ms");
+      vTaskDelay(pdMS_TO_TICKS(5000));
+    }
 
     esp_event_post(UPDATEMANAGER_EVENT, updatemanager_event_t::NEXTION_UPDATE_STARTED, NULL, 0, pdMS_TO_TICKS(500));
 
     std::vector<uint8_t> tft_data_buffer;
     uint8_t consecutive_errors = 0;
     esp_http_client_handle_t http_client;
-    for (;;) { // Try forever to setup a valid HTTP client
+    UpdateManager::_set_update_step("connecting to the manager for the GUI file");
+    uint32_t client_attempts = 0;
+    for (;;) { // Try to setup a valid HTTP client
+      if (++client_attempts > GUI_UPDATE_ATTEMPTS) {
+        UpdateManager::_give_up_gui_update("could not download the GUI file from the manager");
+      }
       http_client = esp_http_client_init(&http_client_config);
       if (http_client == NULL) {
         ESP_LOGE("UpdateManager", "Failed to init http_client. Got NULL! Will try again in 2 seconds.");
@@ -114,6 +165,7 @@ void UpdateManager::update_gui(void *param) {
     }
 
     // Update started. Wait for notifications and when they arrive, download data from offset into buffer and write to display.
+    UpdateManager::_set_update_step("uploading the GUI to the display");
     float progress;
     for (;;) {
       if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20000)) == pdPASS) {
@@ -125,7 +177,11 @@ void UpdateManager::update_gui(void *param) {
           ESP_LOGI("UpdateManager", "Will reset HTTP client. Waiting 2 seconds for cleanup before establishing a new HTTP client.");
           vTaskDelay(pdMS_TO_TICKS(2000));
 
+          uint32_t setup_attempts = 0;
           while (UpdateManager::_setup_http_client(&http_client, &tft_data_buffer, tft_file_url.c_str(), UpdateManager::_nextion_update_current_offset, remote_tft_file_size - UpdateManager::_nextion_update_current_offset) != ESP_OK) {
+            if (++setup_attempts >= GUI_UPDATE_ATTEMPTS) {
+              UpdateManager::_give_up_gui_update("could not reconnect to the manager for the GUI file");
+            }
             ESP_LOGE("UpdateManager", "Failed to setup HTTP client. Will try again in 5 seconds.");
             vTaskDelay(pdMS_TO_TICKS(5000));
           }
@@ -154,7 +210,11 @@ void UpdateManager::update_gui(void *param) {
             esp_http_client_cleanup(http_client);
             vTaskDelay(pdMS_TO_TICKS(5000));
 
-            for (;;) { // Try forever to setup a valid HTTP client
+            uint32_t reconnect_attempts = 0;
+            for (;;) { // Try to setup a valid HTTP client
+              if (++reconnect_attempts > GUI_UPDATE_ATTEMPTS) {
+                UpdateManager::_give_up_gui_update("lost the connection to the manager during the GUI download");
+              }
               http_client = esp_http_client_init(&http_client_config);
               if (http_client == NULL) {
                 ESP_LOGE("UpdateManager", "Failed to init http_client. Got NULL! Will try again in 2 seconds.");
@@ -197,11 +257,15 @@ void UpdateManager::update_gui(void *param) {
           }
         }
 
-        // while (Nextion::write_update_bytes(tft_data_buffer.data(), tft_data_buffer.size()) != ESP_OK) {
-        //   ESP_LOGE("UpdateManager", "Failed to write TFT chunk to UART while updating GUI. Will try again in 5 seconds.");
-        //   vTaskDelay(pdMS_TO_TICKS(5000));
-        // }
-        // ESP_LOGD("UpdateManager", "Wrote %zu bytes to Nextion display. Total bytes written: %llu", tft_data_buffer.size(), UpdateManager::_nextion_update_current_offset + tft_data_buffer.size());
+        uint32_t write_attempts = 0;
+        while (NextionUpdater::write_update_bytes(tft_data_buffer.data(), tft_data_buffer.size()) != ESP_OK) {
+          if (++write_attempts >= GUI_UPDATE_ATTEMPTS) {
+            UpdateManager::_give_up_gui_update("could not write to the display");
+          }
+          ESP_LOGE("UpdateManager", "Failed to write TFT chunk to UART while updating GUI. Will try again in 5 seconds.");
+          vTaskDelay(pdMS_TO_TICKS(5000));
+        }
+        ESP_LOGD("UpdateManager", "Wrote %zu bytes to Nextion display. Total bytes written: %llu", tft_data_buffer.size(), UpdateManager::_nextion_update_current_offset + tft_data_buffer.size());
 
         progress = (std::round((((double)UpdateManager::_nextion_update_current_offset + (double)UpdateManager::_nextion_update_next_chunk_size) / (double)remote_tft_file_size) * 100) / 100) * 100;
         esp_event_post(UPDATEMANAGER_EVENT, updatemanager_event_t::NEXTION_UPDATE_PROGRESS, &progress, sizeof(progress), pdMS_TO_TICKS(250));
@@ -217,10 +281,14 @@ void UpdateManager::update_gui(void *param) {
           vTaskDelay(pdMS_TO_TICKS(2000));
           StatusUpdateManager::reboot();
         }
-        // while (Nextion::start_update(ConfigManager::nextion_upload_baudrate, ConfigManager::use_latest_nextion_upload_protocol, remote_tft_file_size) != ESP_OK) {
-        //   ESP_LOGW("UpdateManager", "Failed to init update process with Nextion display. Will try again in 5000ms");
-        //   vTaskDelay(pdMS_TO_TICKS(5000));
-        // }
+        uint32_t restart_attempts = 0;
+        while (NextionUpdater::start_update(ConfigManager::nextion_upload_baudrate, ConfigManager::use_latest_nextion_upload_protocol, remote_tft_file_size) != ESP_OK) {
+          if (++restart_attempts >= GUI_UPDATE_ATTEMPTS) {
+            UpdateManager::_give_up_gui_update("the display did not take the upload again");
+          }
+          ESP_LOGW("UpdateManager", "Failed to init update process with Nextion display. Will try again in 5000ms");
+          vTaskDelay(pdMS_TO_TICKS(5000));
+        }
       }
     }
 
@@ -239,8 +307,14 @@ void UpdateManager::update_gui(void *param) {
     gui_md5_checksum_url.append(std::to_string(config->nspanel_id));
 
     ESP_LOGD("UpdateManager", "Will download md5 checksum from URL: %s", gui_md5_checksum_url.c_str());
+    UpdateManager::_set_update_step("getting the GUI file's checksum");
     std::vector<uint8_t> data;
+    uint32_t checksum_attempts = 0;
     while (UpdateManager::_download_data(&data, gui_md5_checksum_url.c_str(), -1, -1) != ESP_OK) {
+      if (++checksum_attempts >= GUI_UPDATE_ATTEMPTS) {
+        // The GUI is flashed; only its checksum is unknown, so the manager will offer the update again.
+        UpdateManager::_give_up_gui_update("the GUI was uploaded but its checksum could not be fetched from the manager");
+      }
       ESP_LOGE("UpdateManager", "Failed to get MD5 checksum from manager. Will try again in 1 second.");
       vTaskDelay(pdMS_TO_TICKS(1000));
     }
@@ -259,11 +333,6 @@ void UpdateManager::update_gui(void *param) {
   } else {
     ESP_LOGE("UpdateManager", "Failed to get NSPanelConfig when trying to update GUI.");
   }
-
-  WiFiManager::set_update_in_progress(false); // The update ended without a reboot.
-  UpdateManager::_current_update_task = NULL;
-
-  vTaskDelete(NULL);
 }
 
 void UpdateManager::update_firmware(void *param) {
@@ -280,12 +349,14 @@ void UpdateManager::update_firmware(void *param) {
   firmware_md5_string.append("custom");
 #endif
 
+  UpdateManager::_set_update_step("getting the firmware checksum");
   std::vector<uint8_t> data;
   // Always fetch the checksum, also for forced updates, so that it can be stored as the pending checksum for the firmware about to be flashed.
   if (UpdateManager::_download_data(&data, firmware_md5_string.c_str(), -1, -1) == ESP_OK) {
     std::string md5_string = std::string((char *)data.data(), data.size());
     ESP_LOGD("UpdateManager", "Got new MD5 sum from manager: %s", md5_string.c_str());
 
+    ESP_LOGI("UpdateManager", "Firmware on the manager: %s, on this panel: %s%s.", md5_string.c_str(), ConfigManager::md5_firmware.c_str(), UpdateManager::_force_update ? " (forced update)" : "");
     if (UpdateManager::_force_update || md5_string.compare(ConfigManager::md5_firmware) != 0) {
       if (UpdateManager::_force_update) {
         ESP_LOGI("UpdateManager", "This is a force update, clearing stored checksum for firmware and littlefs.");
@@ -295,6 +366,7 @@ void UpdateManager::update_firmware(void *param) {
         ConfigManager::save_config();
       }
       ESP_LOGI("UpdateManager", "New firmware available. Will update OTA.");
+      UpdateManager::_set_update_step("downloading the firmware");
       if (UpdateManager::_update_firmware_ota() == ESP_OK) {
         ConfigManager::has_updated = true;
         ConfigManager::md5_firmware_pending = md5_string;
@@ -302,6 +374,7 @@ void UpdateManager::update_firmware(void *param) {
 
         ESP_LOGI("UpdateManager", "Firmware update complete. Stored firmware checksum will be updated on next successful boot.");
 
+        UpdateManager::_set_update_step("updating LittleFS");
         if (UpdateManager::update_littlefs(NULL, true) == ESP_OK) {
           ESP_LOGI("UpdateManager", "Update complete. Will restart in 2 seconds");
           vTaskDelay(pdMS_TO_TICKS(2000));
@@ -314,14 +387,15 @@ void UpdateManager::update_firmware(void *param) {
       }
     } else {
       ESP_LOGI("UpdateManager", "Firmware already up to date. Will check LittleFS.");
+      UpdateManager::_set_update_step("checking LittleFS");
       UpdateManager::update_littlefs(NULL, false);
     }
   } else {
-    ESP_LOGE("UpdateManager", "Failed to new firmware MD5 checksum.");
+    ESP_LOGE("UpdateManager", "Failed to get the new firmware's MD5 checksum from %s. Firmware update cancelled.", firmware_md5_string.c_str());
   }
 
   WiFiManager::set_update_in_progress(false); // The update ended without a reboot.
-  UpdateManager::_current_update_task = NULL;
+  UpdateManager::_end_update();
   vTaskDelete(NULL);
 }
 
@@ -493,6 +567,16 @@ esp_err_t UpdateManager::_download_data(std::vector<uint8_t> *return_data, const
     if (UpdateManager::_setup_http_client(&client, return_data, download_url, offset, length) == ESP_OK) {
       // Perform the actual HTTP request to get data
       esp_err_t err = esp_http_client_perform(client);
+      int status_code = esp_http_client_get_status_code(client);
+      if (err == ESP_OK && (status_code < 200 || status_code > 299)) {
+        // The body is an error message, not the data asked for (a checksum would compare as "changed").
+        ESP_LOGE("UpdateManager", "Failed to download data from %s: HTTP status %d.", download_url, status_code);
+        esp_http_client_cleanup(client);
+        return_data->clear();
+        UpdateManager::_download_data_store = nullptr;
+        xSemaphoreGive(UpdateManager::_download_data_store_mutex);
+        return ESP_ERR_NOT_FINISHED;
+      }
 
       if (err == ESP_OK) {
         esp_http_client_cleanup(client);
@@ -535,9 +619,21 @@ esp_err_t UpdateManager::_get_remote_file_size(std::string url, size_t *file_siz
   }
 
   esp_http_client_fetch_headers(client);
-  *file_size = esp_http_client_get_content_length(client);
-
+  int status_code = esp_http_client_get_status_code(client);
+  int64_t content_length = esp_http_client_get_content_length(client);
   esp_http_client_cleanup(client);
+
+  // Anything but 200 has an error message as its body: its length is not the file's size.
+  if (status_code == 404) {
+    return ESP_ERR_NOT_FOUND;
+  } else if (status_code != 200) {
+    ESP_LOGE("UpdateManager", "Got HTTP status %d while getting the size of %s.", status_code, url.c_str());
+    return ESP_ERR_NOT_FINISHED;
+  } else if (content_length <= 0) {
+    ESP_LOGE("UpdateManager", "The manager did not say the size of %s.", url.c_str());
+    return ESP_ERR_NOT_FINISHED;
+  }
+  *file_size = content_length;
   return ESP_OK;
 }
 
@@ -565,6 +661,52 @@ esp_err_t UpdateManager::_http_event_handler(esp_http_client_event_t *event) {
     break;
   }
   return ESP_OK;
+}
+
+void UpdateManager::_set_update_step(const char *step) {
+  UpdateManager::_update_step = step;
+}
+
+void UpdateManager::_end_update() {
+  UpdateManager::_update_step = "idle";
+  UpdateManager::_current_update_task = NULL;
+}
+
+void UpdateManager::_start_update(const std::string &command) {
+  TaskHandle_t running = UpdateManager::_current_update_task;
+  if (running != NULL) {
+    eTaskState state = eTaskGetState(running);
+    if (state == eDeleted || state == eInvalid) [[unlikely]] {
+      // It ended without saying so: do not let it block every update from now on.
+      ESP_LOGW("UpdateManager", "The %s update ended without clearing its task. Starting '%s'.", UpdateManager::_update_kind, command.c_str());
+      UpdateManager::_end_update();
+    } else {
+      ESP_LOGW("UpdateManager", "Ignoring command '%s': the %s update started %lld s ago is still running, at step '%s'.", command.c_str(), UpdateManager::_update_kind,
+               (esp_timer_get_time() - UpdateManager::_update_started_us) / 1000000, UpdateManager::_update_step.load());
+      return;
+    }
+  }
+
+  ESP_LOGI("UpdateManager", "Received command '%s'.", command.c_str());
+  UpdateManager::_update_started_us = esp_timer_get_time();
+  UpdateManager::_update_step = "starting";
+  BaseType_t created;
+  if (command == "tft_update") {
+    if (NSPM_ConfigManager::get_manager_address().empty()) {
+      ESP_LOGE("UpdateManager", "Cannot start TFT update: manager address not yet known.");
+      return;
+    }
+    UpdateManager::_update_kind = "GUI";
+    created = xTaskCreatePinnedToCore(UpdateManager::update_gui, "update_gui", 8192, NULL, 2, &UpdateManager::_current_update_task, 1);
+  } else {
+    UpdateManager::_force_update = command == "firmware_update_force";
+    UpdateManager::_update_kind = UpdateManager::_force_update ? "forced firmware" : "firmware";
+    created = xTaskCreatePinnedToCore(UpdateManager::update_firmware, "update_firmware", 8192, NULL, 2, &UpdateManager::_current_update_task, 1);
+  }
+  if (created != pdPASS) {
+    ESP_LOGE("UpdateManager", "Failed to create the task for command '%s'. Not enough memory?", command.c_str());
+    UpdateManager::_end_update();
+  }
 }
 
 void UpdateManager::_mqtt_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data) {
@@ -595,21 +737,8 @@ void UpdateManager::_mqtt_event_handler(void *arg, esp_event_base_t event_base, 
             ESP_LOGE("UpdateManager", "Failed to create the reboot task. Restarting without the status report.");
             PanelRestart::restart();
           }
-        } else if ((command_string == "firmware_update" || command_string == "firmware_update_force" || command_string == "tft_update") &&
-                   UpdateManager::_current_update_task != NULL) {
-          ESP_LOGW("UpdateManager", "Ignoring command '%s', an update is already running.", command_string.c_str());
-        } else if (command_string.compare("firmware_update") == 0 && UpdateManager::_current_update_task == NULL) {
-          UpdateManager::_force_update = false;
-          xTaskCreatePinnedToCore(UpdateManager::update_firmware, "update_firmware", 8192, NULL, 2, &UpdateManager::_current_update_task, 1);
-        } else if (command_string.compare("firmware_update_force") == 0 && UpdateManager::_current_update_task == NULL) {
-          UpdateManager::_force_update = true;
-          xTaskCreatePinnedToCore(UpdateManager::update_firmware, "update_firmware", 8192, NULL, 2, &UpdateManager::_current_update_task, 1);
-        } else if (command_string.compare("tft_update") == 0 && UpdateManager::_current_update_task == NULL) {
-          if (NSPM_ConfigManager::get_manager_address().empty()) {
-            ESP_LOGE("UpdateManager", "Cannot start TFT update: manager address not yet known.");
-          } else {
-            xTaskCreatePinnedToCore(UpdateManager::update_gui, "update_gui", 8192, NULL, 2, &UpdateManager::_current_update_task, 1);
-          }
+        } else if (command_string == "firmware_update" || command_string == "firmware_update_force" || command_string == "tft_update") {
+          UpdateManager::_start_update(command_string);
         } else if (command_string.compare("register_accept") == 0) {
           // Handled by NSPM_ConfigManager, which also listens on this topic.
         } else {
@@ -628,29 +757,29 @@ void UpdateManager::_task_reboot(void *param) {
 }
 
 void UpdateManager::_nextion_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data) {
-  // switch (event_id) {
-  // case nextion_event_t::UPDATE_READY_FOR_NEXT_CHUNK: {
-  //   UpdateManager::_nextion_update_current_offset += UpdateManager::_nextion_update_next_chunk_size;
-  //   xTaskNotifyGive(UpdateManager::_current_update_task);
-  //   break;
-  // }
+  switch (event_id) {
+  case nextion_event_t::UPDATE_READY_FOR_NEXT_CHUNK: {
+    UpdateManager::_nextion_update_current_offset += UpdateManager::_nextion_update_next_chunk_size;
+    xTaskNotifyGive(UpdateManager::_current_update_task);
+    break;
+  }
 
-  // case nextion_event_t::UPDATE_JUMP_TO_OFFSET: {
-  //   size_t *jump_offset = (size_t *)event_data;
-  //   if (*jump_offset > 0) { // If set to zero, continue and treat it as a 0x05 as 0 means "continue and do not jump"
-  //     UpdateManager::_nextion_update_current_offset = *jump_offset;
-  //     UpdateManager::_nextion_update_reset_http_client = true; // We jumped in file. Reset HTTP client and reconnect with correct "Range"-header set.
-  //   } else {
-  //     UpdateManager::_nextion_update_current_offset += UpdateManager::_nextion_update_next_chunk_size;
-  //   }
-  //   ESP_LOGI("UpdateManager", "Received instruction from Nextion display to jump to %zu TFT file offset.", *jump_offset);
-  //   xTaskNotifyGive(UpdateManager::_current_update_task);
-  //   break;
-  // }
+  case nextion_event_t::UPDATE_JUMP_TO_OFFSET: {
+    size_t *jump_offset = (size_t *)event_data;
+    if (*jump_offset > 0) { // If set to zero, continue and treat it as a 0x05 as 0 means "continue and do not jump"
+      UpdateManager::_nextion_update_current_offset = *jump_offset;
+      UpdateManager::_nextion_update_reset_http_client = true; // We jumped in file. Reset HTTP client and reconnect with correct "Range"-header set.
+    } else {
+      UpdateManager::_nextion_update_current_offset += UpdateManager::_nextion_update_next_chunk_size;
+    }
+    ESP_LOGI("UpdateManager", "Received instruction from Nextion display to jump to %zu TFT file offset.", *jump_offset);
+    xTaskNotifyGive(UpdateManager::_current_update_task);
+    break;
+  }
 
-  // default:
-  //   break;
-  // }
+  default:
+    break;
+  }
 }
 
 esp_err_t UpdateManager::_update_firmware_ota() {

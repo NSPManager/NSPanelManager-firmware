@@ -94,6 +94,12 @@ struct MinimalScreen {
 lv_obj_t *blank_screen = nullptr;
 
 void wake_on_touch(lv_event_t *e) {
+  // The touch only wakes the panel. Ignore it until the finger lifts: the default page is usually
+  // shown while it is still down, and LVGL would take it as a press there, on a button or slider.
+  lv_indev_t *indev = lv_indev_active();
+  if (indev != nullptr) {
+    lv_indev_wait_release(indev);
+  }
   InterfaceManager::request_screen_on();
 }
 

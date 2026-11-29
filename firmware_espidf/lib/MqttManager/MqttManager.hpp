@@ -106,6 +106,18 @@ private:
    */
   static void _handle_suback(int msg_id, bool failed);
 
+  /**
+   * Check that every subscription is back after a (re)connect. Logs once they all are. If some are
+   * still missing after SUBSCRIPTIONS_RESTORE_WARN_MS, logs which; after
+   * SUBSCRIPTIONS_RESTORE_DEADLINE_MS, reconnects to start over, unless the broker refused them:
+   * without its subscriptions the panel would stay connected but deaf to commands. Runs on the
+   * subscription task.
+   */
+  static void _audit_subscriptions();
+
+  // When the current connection was made, 0 while not connected.
+  static inline std::atomic<int64_t> _connected_at_ms = 0;
+
   enum class SubscriptionState {
     PENDING,   // Needs a SUBSCRIBE sent (new, after reconnect, or after a failure).
     IN_FLIGHT, // SUBSCRIBE sent (or being sent), waiting for SUBACK.
@@ -119,6 +131,7 @@ private:
     int64_t sent_ms = 0;          // When the in-flight SUBSCRIBE was sent.
     int64_t next_attempt_ms = 0;  // Earliest time to send the next SUBSCRIBE (backoff after failures).
     uint8_t failures = 0;         // Consecutive failed attempts, used for backoff.
+    bool rejected = false;        // The broker refused it (SUBACK failure, e.g. an ACL) since the last connect.
   };
 
   /**
