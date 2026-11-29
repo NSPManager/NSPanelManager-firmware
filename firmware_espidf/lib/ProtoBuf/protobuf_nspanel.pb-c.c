@@ -681,7 +681,37 @@ const ProtobufCEnumDescriptor nspanel_config__nspanel_display_orientation__descr
   nspanel_config__nspanel_display_orientation__value_ranges,
   NULL,NULL,NULL,NULL   /* reserved[1234] */
 };
-static const ProtobufCFieldDescriptor nspanel_config__field_descriptors[41] =
+static const ProtobufCEnumValue nspanel_config__nspanel_weather_icon_scope__enum_values_by_number[3] =
+{
+  { "WEATHER_ICONS_NONE", "NSPANEL_CONFIG__NSPANEL_WEATHER_ICON_SCOPE__WEATHER_ICONS_NONE", 0 },
+  { "WEATHER_ICONS_CURRENT", "NSPANEL_CONFIG__NSPANEL_WEATHER_ICON_SCOPE__WEATHER_ICONS_CURRENT", 1 },
+  { "WEATHER_ICONS_ALL", "NSPANEL_CONFIG__NSPANEL_WEATHER_ICON_SCOPE__WEATHER_ICONS_ALL", 2 },
+};
+static const ProtobufCIntRange nspanel_config__nspanel_weather_icon_scope__value_ranges[] = {
+{0, 0},{0, 3}
+};
+static const ProtobufCEnumValueIndex nspanel_config__nspanel_weather_icon_scope__enum_values_by_name[3] =
+{
+  { "WEATHER_ICONS_ALL", 2 },
+  { "WEATHER_ICONS_CURRENT", 1 },
+  { "WEATHER_ICONS_NONE", 0 },
+};
+const ProtobufCEnumDescriptor nspanel_config__nspanel_weather_icon_scope__descriptor =
+{
+  PROTOBUF_C__ENUM_DESCRIPTOR_MAGIC,
+  "NSPanelConfig.NSPanelWeatherIconScope",
+  "NSPanelWeatherIconScope",
+  "NSPanelConfig__NSPanelWeatherIconScope",
+  "",
+  3,
+  nspanel_config__nspanel_weather_icon_scope__enum_values_by_number,
+  3,
+  nspanel_config__nspanel_weather_icon_scope__enum_values_by_name,
+  1,
+  nspanel_config__nspanel_weather_icon_scope__value_ranges,
+  NULL,NULL,NULL,NULL   /* reserved[1234] */
+};
+static const ProtobufCFieldDescriptor nspanel_config__field_descriptors[43] =
 {
   {
     "name",
@@ -1175,6 +1205,30 @@ static const ProtobufCFieldDescriptor nspanel_config__field_descriptors[41] =
     0,             /* flags */
     0,NULL,NULL    /* reserved1,reserved2, etc */
   },
+  {
+    "weather_icon_animation",
+    50,
+    PROTOBUF_C_LABEL_NONE,
+    PROTOBUF_C_TYPE_ENUM,
+    0,   /* quantifier_offset */
+    offsetof(NSPanelConfig, weather_icon_animation),
+    &nspanel_config__nspanel_weather_icon_scope__descriptor,
+    NULL,
+    0,             /* flags */
+    0,NULL,NULL    /* reserved1,reserved2, etc */
+  },
+  {
+    "weather_icon_color",
+    51,
+    PROTOBUF_C_LABEL_NONE,
+    PROTOBUF_C_TYPE_ENUM,
+    0,   /* quantifier_offset */
+    offsetof(NSPanelConfig, weather_icon_color),
+    &nspanel_config__nspanel_weather_icon_scope__descriptor,
+    NULL,
+    0,             /* flags */
+    0,NULL,NULL    /* reserved1,reserved2, etc */
+  },
 };
 static const unsigned nspanel_config__field_indices_by_name[] = {
   38,   /* field[38] = button1_entity_page_topic */
@@ -1218,6 +1272,8 @@ static const unsigned nspanel_config__field_indices_by_name[] = {
   20,   /* field[20] = temperature_calibration */
   37,   /* field[37] = tz_posix */
   14,   /* field[14] = use_fahrenheit */
+  41,   /* field[41] = weather_icon_animation */
+  42,   /* field[42] = weather_icon_color */
 };
 static const ProtobufCIntRange nspanel_config__number_ranges[5 + 1] =
 {
@@ -1226,7 +1282,7 @@ static const ProtobufCIntRange nspanel_config__number_ranges[5 + 1] =
   { 30, 23 },
   { 35, 27 },
   { 37, 28 },
-  { 0, 41 }
+  { 0, 43 }
 };
 const ProtobufCMessageDescriptor nspanel_config__descriptor =
 {
@@ -1236,7 +1292,7 @@ const ProtobufCMessageDescriptor nspanel_config__descriptor =
   "NSPanelConfig",
   "",
   sizeof(NSPanelConfig),
-  41,
+  43,
   nspanel_config__field_descriptors,
   nspanel_config__field_indices_by_name,
   5,  nspanel_config__number_ranges,

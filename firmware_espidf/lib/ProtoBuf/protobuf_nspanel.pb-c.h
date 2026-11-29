@@ -111,6 +111,26 @@ typedef enum _NSPanelConfig__NSPanelDisplayOrientation {
   NSPANEL_CONFIG__NSPANEL_DISPLAY_ORIENTATION__PORTRAIT = 2
     PROTOBUF_C__FORCE_ENUM_TO_BE_INT_SIZE(NSPANEL_CONFIG__NSPANEL_DISPLAY_ORIENTATION)
 } NSPanelConfig__NSPanelDisplayOrientation;
+/*
+ * Which of the screensaver's weather icons move, and which are in colour (yellow sun, blue rain,
+ * ...) instead of white. The default (0) is none: white icons that do not move, as from a manager
+ * without these fields.
+ */
+typedef enum _NSPanelConfig__NSPanelWeatherIconScope {
+  /*
+   * No icon
+   */
+  NSPANEL_CONFIG__NSPANEL_WEATHER_ICON_SCOPE__WEATHER_ICONS_NONE = 0,
+  /*
+   * Only the icon of the current weather
+   */
+  NSPANEL_CONFIG__NSPANEL_WEATHER_ICON_SCOPE__WEATHER_ICONS_CURRENT = 1,
+  /*
+   * The current weather's and the forecast's icons; animations in step
+   */
+  NSPANEL_CONFIG__NSPANEL_WEATHER_ICON_SCOPE__WEATHER_ICONS_ALL = 2
+    PROTOBUF_C__FORCE_ENUM_TO_BE_INT_SIZE(NSPANEL_CONFIG__NSPANEL_WEATHER_ICON_SCOPE)
+} NSPanelConfig__NSPanelWeatherIconScope;
 typedef enum _NSPanelStatusReport__State {
   NSPANEL_STATUS_REPORT__STATE__ONLINE = 0,
   NSPANEL_STATUS_REPORT__STATE__OFFLINE = 1,
@@ -272,10 +292,12 @@ struct  NSPanelConfig
   char *button1_entity_page_topic;
   char *button2_entity_page_topic;
   NSPanelConfig__NSPanelDisplayOrientation display_orientation;
+  NSPanelConfig__NSPanelWeatherIconScope weather_icon_animation;
+  NSPanelConfig__NSPanelWeatherIconScope weather_icon_color;
 };
 #define NSPANEL_CONFIG__INIT \
  { PROTOBUF_C_MESSAGE_INIT (&nspanel_config__descriptor) \
-    , (char *)protobuf_c_empty_string, 0, NSPANEL_CONFIG__NSPANEL_DEFAULT_PAGE__HOME, 0, 0, 0, 0, 0, 0, 0, NSPANEL_CONFIG__NSPANEL_SCREENSAVER_MODE__WEATHER_WITH_BACKGROUND, 0, 0, 0, 0, 0, 0,NULL, 0, 0, 0, 0, NSPANEL_CONFIG__NSPANEL_BUTTON_MODE__DIRECT, NSPANEL_CONFIG__NSPANEL_BUTTON_MODE__DIRECT, 0,NULL, 0, 0, 0, 0,NULL, 0,NULL, 0, 0, (char *)protobuf_c_empty_string, 0, 0, 0, 0, 0,NULL, (char *)protobuf_c_empty_string, (char *)protobuf_c_empty_string, (char *)protobuf_c_empty_string, NSPANEL_CONFIG__NSPANEL_DISPLAY_ORIENTATION__LANDSCAPE }
+    , (char *)protobuf_c_empty_string, 0, NSPANEL_CONFIG__NSPANEL_DEFAULT_PAGE__HOME, 0, 0, 0, 0, 0, 0, 0, NSPANEL_CONFIG__NSPANEL_SCREENSAVER_MODE__WEATHER_WITH_BACKGROUND, 0, 0, 0, 0, 0, 0,NULL, 0, 0, 0, 0, NSPANEL_CONFIG__NSPANEL_BUTTON_MODE__DIRECT, NSPANEL_CONFIG__NSPANEL_BUTTON_MODE__DIRECT, 0,NULL, 0, 0, 0, 0,NULL, 0,NULL, 0, 0, (char *)protobuf_c_empty_string, 0, 0, 0, 0, 0,NULL, (char *)protobuf_c_empty_string, (char *)protobuf_c_empty_string, (char *)protobuf_c_empty_string, NSPANEL_CONFIG__NSPANEL_DISPLAY_ORIENTATION__LANDSCAPE, NSPANEL_CONFIG__NSPANEL_WEATHER_ICON_SCOPE__WEATHER_ICONS_NONE, NSPANEL_CONFIG__NSPANEL_WEATHER_ICON_SCOPE__WEATHER_ICONS_NONE }
 
 
 struct  NSPanelWarning
@@ -871,6 +893,7 @@ extern const ProtobufCEnumDescriptor    nspanel_config__nspanel_screensaver_mode
 extern const ProtobufCEnumDescriptor    nspanel_config__nspanel_button_mode__descriptor;
 extern const ProtobufCEnumDescriptor    nspanel_config__nspanel_sound_event__descriptor;
 extern const ProtobufCEnumDescriptor    nspanel_config__nspanel_display_orientation__descriptor;
+extern const ProtobufCEnumDescriptor    nspanel_config__nspanel_weather_icon_scope__descriptor;
 extern const ProtobufCMessageDescriptor nspanel_warning__descriptor;
 extern const ProtobufCMessageDescriptor nspanel_status_report__descriptor;
 extern const ProtobufCEnumDescriptor    nspanel_status_report__state__descriptor;

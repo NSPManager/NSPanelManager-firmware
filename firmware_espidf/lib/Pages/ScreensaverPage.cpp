@@ -11,6 +11,7 @@
 #include <RoomManager.hpp>
 #include <ScreensaverPage.hpp>
 #include <StatusUpdateManager_events.hpp>
+#include <WeatherIcon.hpp>
 // #include <cJSON.h>
 #include <cstdio>
 #include <cstring>
@@ -60,7 +61,7 @@ enum class Anchor {
 struct WeatherScreen {
   lv_obj_t *screen = nullptr;
   lv_obj_t *panels[3]; // Darken the background image behind the text, in "with background" mode
-  lv_obj_t *weather_icon;
+  WeatherIcon weather_icon;
   lv_obj_t *temperature;
   lv_obj_t *max_min_temperature;
   lv_obj_t *inside_temperature_icon;
@@ -73,7 +74,7 @@ struct WeatherScreen {
   lv_obj_t *sunrise;
   lv_obj_t *sunset;
   lv_obj_t *day_name[FORECAST_DAYS];
-  lv_obj_t *day_icon[FORECAST_DAYS];
+  WeatherIcon day_icon[FORECAST_DAYS];
   lv_obj_t *day_max_min[FORECAST_DAYS];
   lv_obj_t *day_precipitation[FORECAST_DAYS];
   lv_obj_t *day_wind[FORECAST_DAYS];
@@ -81,7 +82,7 @@ struct WeatherScreen {
 
 struct MinimalScreen {
   lv_obj_t *screen = nullptr;
-  lv_obj_t *weather_icon;
+  WeatherIcon weather_icon;
   lv_obj_t *temperature;
   lv_obj_t *inside_temperature_icon;
   lv_obj_t *inside_temperature;
@@ -160,7 +161,7 @@ void build_weather_screen() {
   }
 
   // Current weather, top left
-  w.weather_icon = create_icon(w.screen, &font_weather_icons_72, "", 14, 16);
+  w.weather_icon.create(w.screen, &font_weather_icons_72, 14, 16);
   w.temperature = create_label(w.screen, &font_screensaver_temperature_46, 107, 30);
   w.max_min_temperature = create_label(w.screen, &font_screensaver_text_18, 107, 74);
 
@@ -192,7 +193,7 @@ void build_weather_screen() {
   for (int i = 0; i < FORECAST_DAYS; i++) {
     int32_t x = FORECAST_X + i * FORECAST_SPACING;
     w.day_name[i] = create_label(w.screen, &font_screensaver_text_15, x, day_y, Anchor::CENTER, FORECAST_COLUMN_W);
-    w.day_icon[i] = create_icon(w.screen, &font_weather_icons_30, "", x, icon_y, Anchor::CENTER, FORECAST_COLUMN_W);
+    w.day_icon[i].create(w.screen, &font_weather_icons_30, x - FORECAST_COLUMN_W / 2, icon_y, FORECAST_COLUMN_W, LV_TEXT_ALIGN_CENTER);
     w.day_max_min[i] = create_label(w.screen, &font_screensaver_text_15, x, max_min_y, Anchor::CENTER, FORECAST_COLUMN_W);
     w.day_precipitation[i] = create_label(w.screen, &font_screensaver_text_15, x, precipitation_y, Anchor::CENTER, FORECAST_COLUMN_W);
     w.day_wind[i] = create_label(w.screen, &font_screensaver_text_15, x, wind_y, Anchor::CENTER, FORECAST_COLUMN_W);
@@ -204,7 +205,7 @@ void build_minimal_screen() {
   m.screen = create_screen();
 
   // Outside weather, top left
-  m.weather_icon = create_icon(m.screen, &font_weather_icons_30, "", 12, 6);
+  m.weather_icon.create(m.screen, &font_weather_icons_30, 12, 6);
   m.temperature = create_label(m.screen, &font_screensaver_text_18, 48, 17);
 
   // Inside temperature, top right
@@ -244,6 +245,20 @@ bool is_weather_mode(NSPanelConfig__NSPanelScreensaverMode mode) {
 
 bool is_minimal_mode(NSPanelConfig__NSPanelScreensaverMode mode) {
   return mode == NSPANEL_CONFIG__NSPANEL_SCREENSAVER_MODE__DATETIME_WITH_BACKGROUND || mode == NSPANEL_CONFIG__NSPANEL_SCREENSAVER_MODE__DATETIME_WITHOUT_BACKGROUND;
+}
+
+// Colours and animation of the weather icons, as configured: for none, the current weather's only, or all.
+void apply_weather_icon_style(const NSPanelConfig &config) {
+  auto includes = [](NSPanelConfig__NSPanelWeatherIconScope scope, bool current) {
+    return scope == NSPANEL_CONFIG__NSPANEL_WEATHER_ICON_SCOPE__WEATHER_ICONS_ALL ||
+           (current && scope == NSPANEL_CONFIG__NSPANEL_WEATHER_ICON_SCOPE__WEATHER_ICONS_CURRENT);
+  };
+  bool current_colored = includes(config.weather_icon_color, true), current_animated = includes(config.weather_icon_animation, true);
+  weather.weather_icon.set_style(current_colored, current_animated);
+  minimal.weather_icon.set_style(current_colored, current_animated);
+  for (WeatherIcon &icon : weather.day_icon) {
+    icon.set_style(includes(config.weather_icon_color, false), includes(config.weather_icon_animation, false));
+  }
 }
 } // namespace
 
@@ -466,6 +481,9 @@ void ScreensaverPage::_nspm_config_event_handler(void *arg, esp_event_base_t eve
           ScreensaverPage::_update_displayed_date();
           ScreensaverPage::_update_displayed_time();
           xTaskCreatePinnedToCore(ScreensaverPage::_task_update_displayed_weather_data, "update_weather_data", 4096, NULL, 2, NULL, 1);
+        } else {
+          DisplayManager::Lock lock;
+          apply_weather_icon_style(*new_config); // Shown at once, as the screen stays
         }
 
         if (ScreensaverPage::_screensaver_brightness != new_config->screensaver_dim_level) {
@@ -622,10 +640,10 @@ void ScreensaverPage::_task_update_displayed_weather_data(void *param) {
         DisplayManager::Lock lock;
         if (blank_screen != nullptr) {
           // The minimal screensaver shows the outside temperature only.
-          set_text(minimal.weather_icon, data->current_weather_icon);
+          minimal.weather_icon.set_icon(data->current_weather_icon);
           set_text(minimal.temperature, data->current_temperature_string);
 
-          set_text(weather.weather_icon, data->current_weather_icon);
+          weather.weather_icon.set_icon(data->current_weather_icon);
           set_text(weather.temperature, data->current_temperature_string);
           set_text(weather.max_min_temperature, data->current_maxmin_temperature);
           set_text(weather.precipitation, data->current_precipitation_string);
@@ -638,7 +656,7 @@ void ScreensaverPage::_task_update_displayed_weather_data(void *param) {
             bool has_day = i < (int)data->n_forecast_items;
             const NSPanelWeatherUpdate__ForecastItem *item = has_day ? data->forecast_items[i] : nullptr;
             set_text(weather.day_name[i], has_day ? item->display_string : "");
-            set_text(weather.day_icon[i], has_day ? item->weather_icon : "");
+            weather.day_icon[i].set_icon(has_day ? item->weather_icon : "");
             set_text(weather.day_max_min[i], has_day ? item->temperature_maxmin_string : "");
             set_text(weather.day_precipitation[i], has_day ? item->precipitation_string : "");
             set_text(weather.day_wind[i], has_day ? item->wind_string : "");
@@ -702,7 +720,8 @@ void ScreensaverPage::_show_screen_for_mode() {
     set_visible(minimal.inside_temperature, config->show_screensaver_inside_temperature);
     set_visible(minimal.inside_temperature_icon, config->show_screensaver_inside_temperature);
     set_visible(minimal.temperature, config->show_screensaver_outside_temperature);
-    set_visible(minimal.weather_icon, config->show_screensaver_outside_temperature);
+    minimal.weather_icon.set_visible(config->show_screensaver_outside_temperature);
+    apply_weather_icon_style(*config);
 
     // "With background" shows the panel's background image behind the screensaver; without, the screensaver is black.
     bool with_background = mode == NSPANEL_CONFIG__NSPANEL_SCREENSAVER_MODE__WEATHER_WITH_BACKGROUND || mode == NSPANEL_CONFIG__NSPANEL_SCREENSAVER_MODE__DATETIME_WITH_BACKGROUND;
